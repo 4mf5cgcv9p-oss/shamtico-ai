@@ -5,6 +5,7 @@ import pino from "pino";
 const app = express();
 let pairingCode = "";
 let connected = false;
+let starting = false;
 const PHONE = "212781620047";
 
 app.get("/", (req, res) => {
@@ -16,6 +17,8 @@ app.get("/", (req, res) => {
 app.listen(process.env.PORT || 3000);
 
 async function start() {
+  if (starting) return;
+  starting = true;
   const { state, saveCreds } = await useMultiFileAuthState("auth");
   const { version } = await fetchLatestBaileysVersion();
   const sock = makeWASocket({ version, auth: state, logger: pino({ level: "silent" }) });
@@ -23,7 +26,7 @@ async function start() {
   if (!sock.authState.creds.registered) {
     setTimeout(async () => {
       try {
-        pairingCode = await sock.requestPairingCode(PHONE);
+        pairingCode = await sock.requestPairingCode(PHONE, "SHAMTICO");
         console.log("PAIRING CODE:", pairingCode);
       } catch (e) { console.log("pairing error", e); }
     }, 3000);
@@ -31,11 +34,12 @@ async function start() {
 
   sock.ev.on("creds.update", saveCreds);
   sock.ev.on("connection.update", ({ connection, lastDisconnect }) => {
-    if (connection === "open") { connected = true; console.log("connected"); }
+    if (connection === "open") { connected = true; starting = false; console.log("connected"); }
     if (connection === "close") {
       connected = false;
+      starting = false;
       const code = lastDisconnect?.error?.output?.statusCode;
-      if (code !== DisconnectReason.loggedOut) start();
+      if (code !== DisconnectReason.loggedOut) setTimeout(start, 5000);
     }
   });
 
