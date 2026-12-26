@@ -1,29 +1,37 @@
 import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } from "@whiskeysockets/baileys";
 import express from "express";
-import QRCode from "qrcode";
 import pino from "pino";
 
 const app = express();
-let qrImage = "";
+let pairingCode = "";
 let connected = false;
+const PHONE = "212781620047";
 
 app.get("/", (req, res) => {
-  if (connected) return res.send("<h2>متصل ✅</h2>");
-  if (qrImage) return res.send(`<h2>امسح الكود من واتساب</h2><img src="${qrImage}" width="300">`);
-  res.send("<h2>استنى شوي وحدّث الصفحة...</h2>");
+  if (connected) return res.send("<h2>✅ البوت متصل</h2>");
+  if (pairingCode) return res.send(`<h2>كود الربط:</h2><h1>${pairingCode}</h1>`);
+  res.send("<h2>شوي وحدّث الصفحة</h2>");
 });
 
 app.listen(process.env.PORT || 3000);
 
 async function start() {
   const { state, saveCreds } = await useMultiFileAuthState("auth");
-  const sock = makeWASocket({ auth: state, logger: pino({ level: "silent" }) });
+  const { version } = await fetchLatestBaileysVersion();
+  const sock = makeWASocket({ version, auth: state, logger: pino({ level: "silent" }) });
+
+  if (!sock.authState.creds.registered) {
+    setTimeout(async () => {
+      try {
+        pairingCode = await sock.requestPairingCode(PHONE);
+        console.log("PAIRING CODE:", pairingCode);
+      } catch (e) { console.log("pairing error", e); }
+    }, 3000);
+  }
 
   sock.ev.on("creds.update", saveCreds);
-
-  sock.ev.on("connection.update", async ({ connection, lastDisconnect, qr }) => {
-    if (qr) qrImage = await QRCode.toDataURL(qr);
-    if (connection === "open") connected = true;
+  sock.ev.on("connection.update", ({ connection, lastDisconnect }) => {
+    if (connection === "open") { connected = true; console.log("connected"); }
     if (connection === "close") {
       connected = false;
       const code = lastDisconnect?.error?.output?.statusCode;
@@ -36,8 +44,7 @@ async function start() {
     if (!msg.message || msg.key.fromMe) return;
     const text = msg.message.conversation || msg.message.extendedTextMessage?.text || "";
     if (!text) return;
-    await sock.sendMessage(msg.key.remoteJid, { text: "أهلاً فيك بـ Shamtico AI 👋\nوصلتني رسالتك: " + text });
+    await sock.sendMessage(msg.key.remoteJid, { text: "أهلاً! وصلتني رسالتك: " + text });
   });
 }
-
 start();
