@@ -19,21 +19,20 @@ app.listen(process.env.PORT || 3000);
 async function start() {
   if (starting) return;
   starting = true;
-  const { state, saveCreds } = await useMultiFileAuthState("auth");
+  let requested = false;
+  const { state, saveCreds } = await useMultiFileAuthState("auth2");
   const { version } = await fetchLatestBaileysVersion();
   const sock = makeWASocket({ version, auth: state, logger: pino({ level: "silent" }) });
 
-  if (!sock.authState.creds.registered) {
-    setTimeout(async () => {
+  sock.ev.on("creds.update", saveCreds);
+  sock.ev.on("connection.update", async ({ connection, lastDisconnect, qr }) => {
+    if (qr && !requested && !sock.authState.creds.registered) {
+      requested = true;
       try {
-        pairingCode = await sock.requestPairingCode(PHONE, "SHAMTICO");
+        pairingCode = await sock.requestPairingCode(PHONE, "SHAM2026");
         console.log("PAIRING CODE:", pairingCode);
       } catch (e) { console.log("pairing error", e); }
-    }, 3000);
-  }
-
-  sock.ev.on("creds.update", saveCreds);
-  sock.ev.on("connection.update", ({ connection, lastDisconnect }) => {
+    }
     if (connection === "open") { connected = true; starting = false; console.log("connected"); }
     if (connection === "close") {
       connected = false;
