@@ -1,27 +1,20 @@
-const express = require('express');
-const fs = require('fs');
-const path = require('path');
+import express from 'express';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import makeWASocket, {
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  Browsers
+} from '@whiskeysockets/baileys';
 
-let makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers;
-try {
-  const baileys = require('@whiskeysockets/baileys');
-  makeWASocket = baileys.default;
-  useMultiFileAuthState = baileys.useMultiFileAuthState;
-  DisconnectReason = baileys.DisconnectReason;
-  fetchLatestBaileysVersion = baileys.fetchLatestBaileysVersion;
-  Browsers = baileys.Browsers;
-} catch (e) {
-  const baileys = require('@adiwajshing/baileys');
-  makeWASocket = baileys.default;
-  useMultiFileAuthState = baileys.useMultiFileAuthState;
-  DisconnectReason = baileys.DisconnectReason;
-  fetchLatestBaileysVersion = baileys.fetchLatestBaileysVersion;
-  Browsers = baileys.Browsers;
-}
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 let logger;
 try {
-  logger = require('pino')({ level: 'silent' });
+  const pino = (await import('pino')).default;
+  logger = pino({ level: 'silent' });
 } catch (e) {
   const noop = () => {};
   logger = { level: 'silent', trace: noop, debug: noop, info: noop, warn: noop, error: noop, fatal: noop, child: () => logger };
@@ -92,7 +85,7 @@ async function askAI(text) {
 async function startBot() {
   const authFolder = findAuthFolder();
   console.log('AUTH FOLDER:', authFolder);
-  const { state, saveCreds } = await useMultiFileAuthState(authFolder);
+  const { state, saveCreds } = await useMultiFileAuthState(path.join(__dirname, authFolder));
   let version;
   try {
     const latest = await fetchLatestBaileysVersion();
@@ -105,7 +98,7 @@ async function startBot() {
     version,
     auth: state,
     logger,
-    browser: Browsers ? Browsers.macOS('Chrome') : ['Mac OS', 'Chrome', '14.4.1'],
+    browser: Browsers.macOS('Chrome'),
     printQRInTerminal: false,
     syncFullHistory: false,
     markOnlineOnConnect: true
