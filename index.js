@@ -47,10 +47,68 @@ const VISION_MODELS = [
   'openrouter/free'
 ];
 
-const memory = new Map();
+// ===== الذاكرة الدائمة =====
+const MEMORY_FILE = path.join(__dirname, 'memory.json');
+let memory = new Map();
+try {
+  if (fs.existsSync(MEMORY_FILE)) {
+    memory = new Map(Object.entries(JSON.parse(fs.readFileSync(MEMORY_FILE, 'utf8'))));
+    console.log('MEMORY LOADED:', memory.size, 'users');
+  }
+} catch (e) {
+  console.log('MEMORY LOAD ERROR:', e.message);
+}
+
+let saveTimer = null;
+function saveMemory() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    try {
+      fs.writeFileSync(MEMORY_FILE, JSON.stringify(Object.fromEntries(memory)));
+    } catch (e) {
+      console.log('MEMORY SAVE ERROR:', e.message);
+    }
+  }, 1000);
+}
+
+function getUser(jid) {
+  if (!memory.has(jid)) memory.set(jid, { history: [], facts: [] });
+  const user = memory.get(jid);
+  if (!user.history) user.history = [];
+  if (!user.facts) user.facts = [];
+  return user;
+}
+
+function learnFacts(jid, text) {
+  const user = getUser(jid);
+  const patterns = [
+    /(?:اسمي|أنا اسمي|انا اسمي)\s+([^\s.,،!؟?]+(?:\s+[^\s.,،!؟?]+)?)/,
+    /(?:عمري)\s+(\d+\s*(?:سنة|سنين|عام)?)/,
+    /(?:ساكن|عايش|مقيم)\s+(?:في|بـ|ب)\s*([^\s.,،!؟?]+(?:\s+[^\s.,،!؟?]+)?)/,
+    /(?:شغلي|بشتغل|أعمل|اعمل)\s+([^\n.,،!؟?]+)/,
+    /(?:بحب|أحب|احب)\s+([^\n.,،!؟?]+)/,
+    /(?:تذكر|تذكّر|احفظ|خليك متذكر)\s+(?:إنو|انو|أن|ان)?\s*([^\n]+)/
+  ];
+  const labels = ['الاسم', 'العمر', 'السكن', 'الشغل', 'بيحب', 'معلومة'];
+  let learned = false;
+  patterns.forEach((pattern, i) => {
+    const match = text.match(pattern);
+    if (match && match[1]) {
+      const fact = labels[i] + ': ' + match[1].trim();
+      if (!user.facts.includes(fact)) {
+        user.facts.push(fact);
+        learned = true;
+      }
+    }
+  });
+  if (user.facts.length > 50) user.facts = user.facts.slice(-50);
+  if (learned) saveMemory();
+  return learned;
+}
+
 const lastMessageAt = new Map();
 
-const SYSTEM = 'أنت SHAMTICO AI، مساعد ذكي ودود. جاوب بلغة المستخدم، غالباً بالعربية وبلهجة قريبة منه إذا كتب بالعامية. كن دقيقاً ومختصراً إلا إذا طلب شرحاً مفصلاً. إذا ما عرفت، قول ما بعرف ولا تخترع.';
+const SYSTEM = 'أنت SHAMTICO AI، مساعد ذكي ودود. جاوب بلغة المستخدم، غالباً بالعربية وبلهجة قريبة منه إذا كتب بالعامية. كن دقيقاً ومختصراً إلا إذا طلب شرحاً مفصلاً. إذا ما عرفت، قول ما بعرف ولا تخترع. عندك ذاكرة: استخدم معلومات المستخدم المعروفة وسجل المحادثة، وناديه باسمه أحياناً بشكل طبيعي بدون مبالغة، ولا تقول إنك نسيت إذا المعلومة موجودة عندك.';
 
 function unwrap(message) {
   if (!message) return null;
@@ -72,7 +130,21 @@ function getText(message) {
     || '';
 }
 
+async function callPollinations(messages) {
+  const response = await fetch('https://text.pollinations.ai/openai', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'openai', messages })
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data?.error?.message || ('HTTP ' + response.status));
+  const reply = data.choices?.[0]?.message?.content;
+  if (!reply) throw new Error('Empty reply');
+  return reply.trim();
+}
+
 async function callAI(models, messages) {
+  if (!API_KEY) return callPollinations(messages);
   let lastError;
   for (const model of models) {
     try {
@@ -94,20 +166,25 @@ async function callAI(models, messages) {
       console.log('AI ERROR:', model, e.message);
     }
   }
-  throw lastError || new Error('All AI models failed');
+  console.log('OPENROUTER FAILED, TRYING POLLINATIONS');
+  return callPollinations(messages);
 }
 
 async function askAI(jid, text) {
-  const history = memory.get(jid) || [];
+  const user = getUser(jid);
+  const factsText = user.facts.length
+    ? '\n\nمعلومات معروفة عن هالمستخدم:\n- ' + user.facts.join('\n- ')
+    : '';
   const messages = [
-    { role: 'system', content: SYSTEM },
-    ...history,
+    { role: 'system', content: SYSTEM + factsText },
+    ...user.history,
     { role: 'user', content: text }
   ];
   const reply = await callAI(TEXT_MODELS, messages);
-  history.push({ role: 'user', content: text });
-  history.push({ role: 'assistant', content: reply });
-  memory.set(jid, history.slice(-20));
+  user.history.push({ role: 'user', content: text });
+  user.history.push({ role: 'assistant', content: reply });
+  user.history = user.history.slice(-40);
+  saveMemory();
   return reply;
 }
 
@@ -134,6 +211,15 @@ async function generateImage(prompt) {
 
 let sock = null;
 let starting = false;
+
+async function requestPairing() {
+  if (!sock || !PHONE || sock.authState.creds.registered) return;
+  const code = PAIR_CODE.length === 8
+    ? await sock.requestPairingCode(PHONE, PAIR_CODE)
+    : await sock.requestPairingCode(PHONE);
+  status = 'waiting for pairing';
+  console.log('PAIRING CODE:', code);
+}
 
 async function startBot() {
   if (starting) return;
@@ -182,15 +268,8 @@ async function startBot() {
         console.log('ERROR: PHONE_NUMBER is missing');
       } else {
         status = 'waiting for pairing';
-        setTimeout(async () => {
-          try {
-            const code = PAIR_CODE.length === 8
-              ? await sock.requestPairingCode(PHONE, PAIR_CODE)
-              : await sock.requestPairingCode(PHONE);
-            console.log('PAIRING CODE:', code);
-          } catch (e) {
-            console.log('PAIRING ERROR:', e.message);
-          }
+        setTimeout(() => {
+          requestPairing().catch(e => console.log('PAIRING ERROR:', e.message));
         }, 3000);
       }
     }
@@ -241,16 +320,28 @@ async function startBot() {
 
           if (['مساعدة', '/help', 'help'].includes(text.toLowerCase())) {
             await sock.sendMessage(jid, {
-              text: 'أهلاً فيك عند SHAMTICO AI 🤖\n\n• ابعت أي سؤال وبجاوبك\n• ابعت صورة وبشرحلك ياها\n• اكتب: ارسم قطة على القمر\n• ابعت صورة مع كلمة: عدّلها وخليها كرتون\n• اكتب: امسح، لتصفير الذاكرة'
+              text: 'أهلاً فيك عند SHAMTICO AI 🤖\n\n• ابعت أي سؤال وبجاوبك\n• قلّي اسمك ومعلوماتك وبتذكرها\n• ابعت صورة وبشرحلك ياها\n• اكتب: ارسم قطة على القمر\n• ابعت صورة مع كلمة: عدّلها وخليها كرتون\n• اكتب: شو بتتذكر عني؟\n• اكتب: امسح، لتصفير الذاكرة'
             }, { quoted: msg });
             continue;
           }
 
           if (['امسح', 'ابدأ من جديد', '/reset'].includes(text)) {
             memory.delete(jid);
+            saveMemory();
             await sock.sendMessage(jid, { text: 'تم، مسحت ذاكرة محادثتنا وبلشنا من جديد ✅' }, { quoted: msg });
             continue;
           }
+
+          if (/شو بتتذكر عني|شو بتعرف عني|شو متذكر/.test(text)) {
+            const user = getUser(jid);
+            const reply = user.facts.length
+              ? 'اللي متذكرو عنك 🧠\n- ' + user.facts.join('\n- ')
+              : 'لسا ما بعرف عنك شي، قلّي اسمك وأي معلومة وبتذكرها 🧠';
+            await sock.sendMessage(jid, { text: reply }, { quoted: msg });
+            continue;
+          }
+
+          if (text) learnFacts(jid, text);
 
           const drawMatch = text.match(/^(ارسم|ارسملي|صمم|ولّد صورة|ولد صورة|صورة)\s*[:：]?\s+(.+)/s);
           if (drawMatch && !isImage) {
@@ -299,3 +390,8 @@ async function startBot() {
 }
 
 startBot();
+
+// تجديد كود الربط تلقائياً كل 40 ثانية حتى يتم الربط
+setInterval(() => {
+  requestPairing().catch(e => console.log('PAIRING REFRESH ERROR:', e.message));
+}, 40000);
