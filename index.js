@@ -27,10 +27,11 @@ const PHONE = (process.env.PHONE_NUMBER || '').replace(/\D/g, '');
 const API_KEY = process.env.OPENROUTER_API_KEY || '';
 const PAIR_CODE = (process.env.PAIR_CODE || '').trim();
 let status = 'starting';
+let pairingCode = '';
 
 app.disable('x-powered-by');
 app.get('/', (req, res) => {
-  res.send('<h2>SHAMTICO AI</h2><p>Status: ' + status + '</p>');
+  res.send('<h2>SHAMTICO AI</h2><p>Status: ' + status + '</p>' + (pairingCode ? '<h1>' + pairingCode + '</h1>' : ''));
 });
 app.listen(PORT, () => console.log('Server on port', PORT));
 
@@ -47,7 +48,6 @@ const VISION_MODELS = [
   'openrouter/free'
 ];
 
-// ===== الذاكرة الدائمة =====
 const MEMORY_FILE = path.join(__dirname, 'memory.json');
 let memory = new Map();
 try {
@@ -211,14 +211,23 @@ async function generateImage(prompt) {
 
 let sock = null;
 let starting = false;
+let pairingRequested = false;
+let reconnectDelay = 5000;
 
 async function requestPairing() {
-  if (!sock || !PHONE || sock.authState.creds.registered) return;
-  const code = PAIR_CODE.length === 8
-    ? await sock.requestPairingCode(PHONE, PAIR_CODE)
-    : await sock.requestPairingCode(PHONE);
-  status = 'waiting for pairing';
-  console.log('PAIRING CODE:', code);
+  if (pairingRequested || !sock || !PHONE || sock.authState.creds.registered) return;
+  pairingRequested = true;
+  try {
+    pairingCode = PAIR_CODE.length === 8
+      ? await sock.requestPairingCode(PHONE, PAIR_CODE)
+      : await sock.requestPairingCode(PHONE);
+    status = 'waiting for pairing';
+    console.log('PAIRING CODE:', pairingCode);
+  } catch (e) {
+    status = 'pairing failed: ' + e.message;
+    console.log('PAIRING ERROR:', e.message);
+    console.log('STOPPED: will not retry pairing automatically');
+  }
 }
 
 async function startBot() {
@@ -268,9 +277,7 @@ async function startBot() {
         console.log('ERROR: PHONE_NUMBER is missing');
       } else {
         status = 'waiting for pairing';
-        setTimeout(() => {
-          requestPairing().catch(e => console.log('PAIRING ERROR:', e.message));
-        }, 3000);
+        setTimeout(requestPairing, 3000);
       }
     }
 
@@ -278,6 +285,8 @@ async function startBot() {
       const { connection, lastDisconnect } = update;
       if (connection === 'open') {
         status = 'connected';
+        pairingCode = '';
+        reconnectDelay = 5000;
         console.log('CONNECTED TO WHATSAPP');
         try {
           await sock.updateProfileName('SHAMTICO AI');
@@ -291,10 +300,14 @@ async function startBot() {
         const code = lastDisconnect?.error?.output?.statusCode;
         console.log('CLOSE:', code);
         starting = false;
-        if (code !== DisconnectReason.loggedOut) {
-          setTimeout(startBot, 5000);
-        } else {
+        if (code === DisconnectReason.loggedOut) {
           console.log('LOGGED OUT: delete auth_info_v2 and pair again');
+        } else if (!sock.authState.creds.registered) {
+          console.log('NOT PAIRED: stopped, will not reconnect or request a new code');
+        } else {
+          console.log('Reconnecting in', reconnectDelay / 1000, 'seconds');
+          setTimeout(startBot, reconnectDelay);
+          reconnectDelay = Math.min(reconnectDelay * 2, 300000);
         }
       }
     });
@@ -385,13 +398,7 @@ async function startBot() {
   } catch (e) {
     console.log('START ERROR:', e.message);
     starting = false;
-    setTimeout(startBot, 5000);
   }
 }
 
 startBot();
-
-// تجديد كود الربط تلقائياً كل 40 ثانية حتى يتم الربط
-setInterval(() => {
-  requestPairing().catch(e => console.log('PAIRING REFRESH ERROR:', e.message));
-}, 40000);
