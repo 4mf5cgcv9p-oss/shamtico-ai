@@ -8,11 +8,13 @@ app.disable('x-powered-by');
 app.use(express.json({ limit: '15mb' }));
 
 const TEXT_MODELS = [
+  'openrouter/free',
   'meta-llama/llama-3.3-70b-instruct:free',
   'deepseek/deepseek-chat-v3-0324:free',
   'qwen/qwen3-235b-a22b:free'
 ];
 const VISION_MODELS = [
+  'openrouter/free',
   'qwen/qwen2.5-vl-72b-instruct:free',
   'meta-llama/llama-3.2-11b-vision-instruct:free'
 ];
@@ -74,7 +76,7 @@ async function webSearch(query) {
 }
 
 async function callOpenRouter(models, messages) {
-  if (!API_KEY) throw new Error('NO_KEY');
+  if (!API_KEY) throw new Error('NO_KEY: مفتاح OPENROUTER_API_KEY مو موجود بـ Render');
   let lastError;
   for (const model of models) {
     try {
@@ -82,35 +84,46 @@ async function callOpenRouter(models, messages) {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': 'Bearer ' + API_KEY
+          'Authorization': 'Bearer ' + API_KEY,
+          'HTTP-Referer': 'https://shamtico-ai-1.onrender.com',
+          'X-Title': 'SHAMTICO AI'
         },
         body: JSON.stringify({ model, messages }),
         signal: AbortSignal.timeout(90000)
       });
       const data = await r.json();
-      if (!r.ok) throw new Error(data?.error?.message || 'AI_ERROR');
+      if (!r.ok) throw new Error(model + ' => ' + (data?.error?.message || r.status));
       const reply = data?.choices?.[0]?.message?.content;
-      if (!reply) throw new Error('EMPTY');
+      if (!reply) throw new Error(model + ' => EMPTY');
       return reply.trim();
     } catch (e) {
       lastError = e;
-      console.log('MODEL FAILED:', model, e.message);
+      console.log('MODEL FAILED:', e.message);
     }
   }
   throw lastError || new Error('AI_FAILED');
 }
 
 async function callFallback(text) {
-  const url = 'https://text.pollinations.ai/' + encodeURIComponent(systemPrompt() + '\n\nالمستخدم: ' + text);
-  const r = await fetch(url, { signal: AbortSignal.timeout(90000) });
-  if (!r.ok) throw new Error('FALLBACK_FAILED');
-  const reply = (await r.text()).trim();
-  if (!reply) throw new Error('EMPTY');
-  return reply;
+  const urls = [
+    'https://text.pollinations.ai/' + encodeURIComponent(text) + '?model=openai',
+    'https://text.pollinations.ai/' + encodeURIComponent(text)
+  ];
+  let lastError;
+  for (const url of urls) {
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(90000) });
+      if (!r.ok) throw new Error('FALLBACK ' + r.status);
+      const reply = (await r.text()).trim();
+      if (!reply) throw new Error('EMPTY');
+      return reply;
+    } catch (e) { lastError = e; }
+  }
+  throw lastError;
 }
 
 app.get('/health', (req, res) => {
-  res.json({ ok: true, app: 'SHAMTICO AI', activeChats, activeImages });
+  res.json({ ok: true, app: 'SHAMTICO AI', hasKey: !!API_KEY, activeChats, activeImages });
 });
 
 app.post('/api/chat', async (req, res) => {
@@ -152,8 +165,12 @@ app.post('/api/chat', async (req, res) => {
           { role: 'user', content: message }
         ]);
       } catch (e) {
-        console.log('OPENROUTER FAILED, TRYING FALLBACK');
-        reply = await callFallback(message + context);
+        console.log('OPENROUTER FAILED:', e.message, 'TRYING FALLBACK');
+        try {
+          reply = await callFallback(systemPrompt() + context + '\n\nالمستخدم: ' + message);
+        } catch (e2) {
+          throw new Error(e.message + ' | ' + e2.message);
+        }
       }
     }
     history.push({ role: 'user', content: message || '[صورة]' });
@@ -162,7 +179,7 @@ app.post('/api/chat', async (req, res) => {
     res.json({ reply });
   } catch (e) {
     console.log('CHAT ERROR:', e.message);
-    res.status(500).json({ error: 'صار ضغط على السيرفر، جرّب بعد شوي' });
+    res.status(500).json({ error: 'ما اشتغل الرد، السبب: ' + e.message });
   } finally {
     activeChats--;
   }
@@ -223,31 +240,46 @@ app.get('/', (req, res) => {
 <title>SHAMTICO AI</title>
 <style>
 *{box-sizing:border-box;font-family:system-ui,sans-serif}
-body{margin:0;background:#0f0f14;color:#fff;height:100dvh;display:flex;flex-direction:column}
-header{padding:14px;text-align:center;background:#171722;border-bottom:1px solid #2a2a3a}
-header h1{margin:0;font-size:22px}
-header p{margin:4px 0 0;color:#aaa;font-size:13px}
-#chat{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:10px}
-.msg{max-width:85%;padding:11px 14px;border-radius:16px;line-height:1.7;white-space:pre-wrap;word-break:break-word}
-.me{align-self:flex-start;background:#6c3df4}
-.bot{align-self:flex-end;background:#222233}
+body{margin:0;background:#0b0b12;color:#fff;height:100dvh;display:flex;flex-direction:column}
+header{padding:16px;text-align:center;background:linear-gradient(135deg,#171722,#241447);border-bottom:1px solid #2a2a3a}
+header h1{margin:0;font-size:26px;letter-spacing:1px}
+header p{margin:6px 0 0;color:#bbb;font-size:14px}
+#chat{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:12px}
+.msg{max-width:88%;padding:12px 15px;border-radius:18px;line-height:1.8;white-space:pre-wrap;word-break:break-word;font-size:16px}
+.me{align-self:flex-start;background:#6c3df4;border-bottom-right-radius:6px}
+.bot{align-self:flex-end;background:#1e1e2e;border:1px solid #2c2c40;border-bottom-left-radius:6px}
 .msg img{max-width:100%;border-radius:12px;display:block}
-footer{padding:10px;background:#171722;display:flex;gap:8px;align-items:center}
-#text{flex:1;padding:13px;border-radius:24px;border:1px solid #333;background:#0f0f14;color:#fff;font-size:16px;min-width:0}
-button{border:0;border-radius:50%;width:44px;height:44px;font-size:18px;background:#6c3df4;color:#fff;cursor:pointer;flex-shrink:0}
-.small{background:#2a2a3a}
+#options{display:flex;gap:8px;padding:10px 12px 0;overflow-x:auto;background:#12121c}
+.chip{white-space:nowrap;border:1px solid #3a3a55;background:#1c1c2c;color:#fff;border-radius:20px;padding:9px 14px;font-size:14px;cursor:pointer}
+footer{padding:10px 12px 14px;background:#12121c}
+#row{display:flex;gap:8px;align-items:center}
+#text{flex:1;padding:15px 16px;border-radius:26px;border:1px solid #3a3a55;background:#0b0b12;color:#fff;font-size:16px;min-width:0;outline:none}
+#sendBtn{border:0;border-radius:50%;width:52px;height:52px;font-size:20px;background:#6c3df4;color:#fff;cursor:pointer;flex-shrink:0}
+#tools{display:flex;gap:8px;margin-top:10px}
+.tool{flex:1;border:1px solid #2c2c40;background:#1c1c2c;color:#ddd;border-radius:14px;padding:10px 4px;font-size:13px;cursor:pointer}
 </style>
 </head>
 <body>
-<header><h1>SHAMTICO AI</h1><p>دردشة مفتوحة • بحث ويب • اكتب "ارسم" + الوصف لصورة</p></header>
+<header><h1>SHAMTICO AI</h1><p>دردشة مستقلة • بحث ويب • صور • صوت</p></header>
 <div id="chat"></div>
+<div id="options">
+<button class="chip" data-t="شو أخبار اليوم؟">📰 أخبار اليوم</button>
+<button class="chip" data-t="ارسم قطة على القمر">🎨 ارسم صورة</button>
+<button class="chip" data-t="احكيلي نكتة">😂 نكتة</button>
+<button class="chip" data-t="عطيني فائدة دينية">🕌 فائدة دينية</button>
+<button class="chip" data-t="تخيل معي مدينة فوق الغيوم">✨ تخيل معي</button>
+</div>
 <footer>
-<button class="small" id="newBtn" title="محادثة جديدة">🗑️</button>
-<button class="small" id="speakBtn" title="سماع آخر رد">🔊</button>
-<button class="small" id="imgBtn" title="إرفاق صورة">🖼️</button>
-<button class="small" id="micBtn" title="صوت">🎤</button>
-<input id="text" placeholder="اكتب رسالتك..." autocomplete="off">
+<div id="row">
+<input id="text" placeholder="اكتب رسالتك هون..." autocomplete="off">
 <button id="sendBtn">➤</button>
+</div>
+<div id="tools">
+<button class="tool" id="micBtn">🎤 صوت</button>
+<button class="tool" id="imgBtn">🖼️ صورة</button>
+<button class="tool" id="speakBtn">🔊 سماع الرد</button>
+<button class="tool" id="newBtn">🗑️ جديد</button>
+</div>
 <input type="file" id="file" accept="image/*" hidden>
 </footer>
 <script>
@@ -267,7 +299,7 @@ function addImg(url){
   var i=document.createElement('img');i.src=url;d.appendChild(i);
   chat.appendChild(d);chat.scrollTop=chat.scrollHeight;
 }
-add('أهلاً فيك بـ SHAMTICO AI 👋 اسألني أي شي، أو عن أخبار اليوم، أو اكتب: ارسم قطة على القمر','bot');
+add('أهلاً فيك بـ SHAMTICO AI 👋\\nاسألني أي شي، أو كبس خيار من تحت، أو اكتب: ارسم قطة على القمر','bot');
 async function send(){
   var m=text.value.trim();
   if(!m&&!pendingImage)return;
@@ -293,6 +325,9 @@ async function send(){
 }
 document.getElementById('sendBtn').onclick=send;
 text.addEventListener('keydown',function(e){if(e.key==='Enter')send();});
+document.querySelectorAll('.chip').forEach(function(b){
+  b.onclick=function(){text.value=b.dataset.t;send();};
+});
 var file=document.getElementById('file');
 document.getElementById('imgBtn').onclick=function(){file.click();};
 file.onchange=function(){
