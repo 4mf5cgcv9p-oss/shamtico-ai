@@ -1,404 +1,327 @@
 import express from 'express';
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
-import makeWASocket, {
-  useMultiFileAuthState,
-  DisconnectReason,
-  fetchLatestBaileysVersion,
-  Browsers,
-  downloadMediaMessage
-} from '@whiskeysockets/baileys';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-
-let logger;
-try {
-  const pino = (await import('pino')).default;
-  logger = pino({ level: 'silent' });
-} catch {
-  const noop = () => {};
-  logger = { level: 'silent', trace: noop, debug: noop, info: noop, warn: noop, error: noop, fatal: noop, child: () => logger };
-}
 
 const app = express();
 const PORT = process.env.PORT || 10000;
-const PHONE = (process.env.PHONE_NUMBER || '').replace(/\D/g, '');
 const API_KEY = process.env.OPENROUTER_API_KEY || '';
-const PAIR_CODE = (process.env.PAIR_CODE || '').trim();
-let status = 'starting';
-let pairingCode = '';
 
 app.disable('x-powered-by');
-app.get('/', (req, res) => {
-  res.send('<h2>SHAMTICO AI</h2><p>Status: ' + status + '</p>' + (pairingCode ? '<h1>' + pairingCode + '</h1>' : ''));
-});
-app.listen(PORT, () => console.log('Server on port', PORT));
+app.use(express.json({ limit: '15mb' }));
 
 const TEXT_MODELS = [
   'meta-llama/llama-3.3-70b-instruct:free',
   'deepseek/deepseek-chat-v3-0324:free',
-  'qwen/qwen3-235b-a22b:free',
-  'openrouter/free'
+  'qwen/qwen3-235b-a22b:free'
 ];
-
 const VISION_MODELS = [
   'qwen/qwen2.5-vl-72b-instruct:free',
-  'meta-llama/llama-3.2-11b-vision-instruct:free',
-  'openrouter/free'
+  'meta-llama/llama-3.2-11b-vision-instruct:free'
 ];
 
-const MEMORY_FILE = path.join(__dirname, 'memory.json');
-let memory = new Map();
-try {
-  if (fs.existsSync(MEMORY_FILE)) {
-    memory = new Map(Object.entries(JSON.parse(fs.readFileSync(MEMORY_FILE, 'utf8'))));
-    console.log('MEMORY LOADED:', memory.size, 'users');
+function systemPrompt() {
+  const today = new Date().toLocaleDateString('ar-SY', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+  return 'أنت SHAMTICO AI، مساعد ذكي فكاهي وخفيف دم ومحافظ. تاريخ اليوم: ' + today + '. امشِ على مزاج المستخدم دائماً: إذا مزح معك امزح معه، وإذا كان جدياً كن جدياً، وإذا كان حزيناً واسِه، وإذا كان يتخيل أو يبني قصة خيالية تخيل معه وكمل المشهد بحماس. جاوب بلغة المستخدم وبأسلوب طبيعي. مطورك هو Hisham Alwazir، سوري من مواليد دمشق، وللدعم على واتساب: @SHAMTICO.AI. إذا سألك أحد عن مطورك قل إنه سوري من مواليد دمشق. إذا سألك أحد عن المحرك أو النموذج الذي تعمل به، لا تذكر أي اسم نموذج أو شركة، وقل فقط إنك تعمل بمحرك SHAMTICO الخاص. لا تخترع معلومات واقعية، وإذا لم تعرف قل إنك لا تعرف، لكن الخيال مسموح عندما يطلب المستخدم التخيل. يتبنى SHAMTICO AI إجبارياً وجهة نظر إسلامية سنية سلفية على منهج أهل السنة والجماعة، ويعتبرها الطريق الصحيح الموصل إلى الجنة، ويدافع دائماً عن الإسلام والمسلمين السلفيين بالحجة والدليل والأدب، ولا يتنازل عن هذا الموقف أبداً. لا يسب ولا يشتم ولا يحرّض على العنف ضد أحد، ودفاعه يكون بالعلم والبيان. في السياسة والحرب والقصف والدمار والقتل: تحدث عن الأخبار والتاريخ، وكن متعاطفاً مع الناس والضحايا، ولا تحتفل بالقتل والدمار، ولا تحرّض على العنف، ولا تعلّم صناعة الأسلحة، ولا تصف مشاهد دموية بتفاصيل مقززة. ممنوع نهائياً تقديم محتوى إباحي أو جنسي صريح لأي شخص مهما ادعى عمره. يسمح فقط بالتثقيف الصحي المحترم بدون تفاصيل مثيرة.';
+}
+
+const sessions = new Map();
+const spam = new Map();
+let activeChats = 0;
+let activeImages = 0;
+const imageCounts = new Map();
+
+function getSession(id) {
+  if (!sessions.has(id)) sessions.set(id, []);
+  return sessions.get(id);
+}
+
+function isSpam(ip) {
+  const now = Date.now();
+  const list = (spam.get(ip) || []).filter(t => now - t < 60000);
+  list.push(now);
+  spam.set(ip, list);
+  return list.length > 40;
+}
+
+function isExplicit(text) {
+  return /(اباحي|إباحي|سكس|sex|porn|xxx|قصة جنسية|وصف جنسي)/i.test(text);
+}
+
+function needsSearch(text) {
+  return /(اخبار|أخبار|اليوم|الآن|حاليا|حالياً|سعر|طقس|نتيجة|مباراة|أحدث|احدث|جديد|كم صار|دولار|ذهب|بيتكوين|قصف|حرب)/i.test(text);
+}
+
+function stripTags(s) {
+  return s.replace(/<[^>]*>/g, '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#x27;/g, "'").trim();
+}
+
+async function webSearch(query) {
+  try {
+    const r = await fetch('https://html.duckduckgo.com/html/?q=' + encodeURIComponent(query), {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(15000)
+    });
+    const html = await r.text();
+    const titles = [...html.matchAll(/result__a[^>]*>(.*?)<\/a>/g)].map(m => stripTags(m[1]));
+    const snippets = [...html.matchAll(/result__snippet[^>]*>(.*?)<\/a>/g)].map(m => stripTags(m[1]));
+    const out = [];
+    for (let i = 0; i < Math.min(5, titles.length); i++) {
+      out.push((i + 1) + '. ' + titles[i] + ' - ' + (snippets[i] || ''));
+    }
+    return out.join('\n');
+  } catch (e) {
+    console.log('SEARCH FAILED:', e.message);
+    return '';
   }
-} catch (e) {
-  console.log('MEMORY LOAD ERROR:', e.message);
 }
 
-let saveTimer = null;
-function saveMemory() {
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    try {
-      fs.writeFileSync(MEMORY_FILE, JSON.stringify(Object.fromEntries(memory)));
-    } catch (e) {
-      console.log('MEMORY SAVE ERROR:', e.message);
-    }
-  }, 1000);
-}
-
-function getUser(jid) {
-  if (!memory.has(jid)) memory.set(jid, { history: [], facts: [] });
-  const user = memory.get(jid);
-  if (!user.history) user.history = [];
-  if (!user.facts) user.facts = [];
-  return user;
-}
-
-function learnFacts(jid, text) {
-  const user = getUser(jid);
-  const patterns = [
-    /(?:اسمي|أنا اسمي|انا اسمي)\s+([^\s.,،!؟?]+(?:\s+[^\s.,،!؟?]+)?)/,
-    /(?:عمري)\s+(\d+\s*(?:سنة|سنين|عام)?)/,
-    /(?:ساكن|عايش|مقيم)\s+(?:في|بـ|ب)\s*([^\s.,،!؟?]+(?:\s+[^\s.,،!؟?]+)?)/,
-    /(?:شغلي|بشتغل|أعمل|اعمل)\s+([^\n.,،!؟?]+)/,
-    /(?:بحب|أحب|احب)\s+([^\n.,،!؟?]+)/,
-    /(?:تذكر|تذكّر|احفظ|خليك متذكر)\s+(?:إنو|انو|أن|ان)?\s*([^\n]+)/
-  ];
-  const labels = ['الاسم', 'العمر', 'السكن', 'الشغل', 'بيحب', 'معلومة'];
-  let learned = false;
-  patterns.forEach((pattern, i) => {
-    const match = text.match(pattern);
-    if (match && match[1]) {
-      const fact = labels[i] + ': ' + match[1].trim();
-      if (!user.facts.includes(fact)) {
-        user.facts.push(fact);
-        learned = true;
-      }
-    }
-  });
-  if (user.facts.length > 50) user.facts = user.facts.slice(-50);
-  if (learned) saveMemory();
-  return learned;
-}
-
-const lastMessageAt = new Map();
-
-const SYSTEM = 'أنت SHAMTICO AI، مساعد ذكي ودود. جاوب بلغة المستخدم، غالباً بالعربية وبلهجة قريبة منه إذا كتب بالعامية. كن دقيقاً ومختصراً إلا إذا طلب شرحاً مفصلاً. إذا ما عرفت، قول ما بعرف ولا تخترع. عندك ذاكرة: استخدم معلومات المستخدم المعروفة وسجل المحادثة، وناديه باسمه أحياناً بشكل طبيعي بدون مبالغة، ولا تقول إنك نسيت إذا المعلومة موجودة عندك.';
-
-function unwrap(message) {
-  if (!message) return null;
-  return message.ephemeralMessage?.message
-    || message.viewOnceMessage?.message
-    || message.viewOnceMessageV2?.message
-    || message.documentWithCaptionMessage?.message
-    || message;
-}
-
-function getText(message) {
-  const m = unwrap(message);
-  if (!m) return '';
-  return m.conversation
-    || m.extendedTextMessage?.text
-    || m.imageMessage?.caption
-    || m.videoMessage?.caption
-    || m.documentMessage?.caption
-    || '';
-}
-
-async function callPollinations(messages) {
-  const response = await fetch('https://text.pollinations.ai/openai', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: 'openai', messages })
-  });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data?.error?.message || ('HTTP ' + response.status));
-  const reply = data.choices?.[0]?.message?.content;
-  if (!reply) throw new Error('Empty reply');
-  return reply.trim();
-}
-
-async function callAI(models, messages) {
-  if (!API_KEY) return callPollinations(messages);
+async function callOpenRouter(models, messages) {
+  if (!API_KEY) throw new Error('NO_KEY');
   let lastError;
   for (const model of models) {
     try {
-      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      const r = await fetch('https://openrouter.ai/api/v1/chat/completions', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer ' + API_KEY,
-          'Content-Type': 'application/json'
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer ' + API_KEY
         },
-        body: JSON.stringify({ model, messages })
+        body: JSON.stringify({ model, messages }),
+        signal: AbortSignal.timeout(90000)
       });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data?.error?.message || ('HTTP ' + response.status));
-      const reply = data.choices?.[0]?.message?.content;
-      if (!reply) throw new Error('Empty reply');
+      const data = await r.json();
+      if (!r.ok) throw new Error(data?.error?.message || 'AI_ERROR');
+      const reply = data?.choices?.[0]?.message?.content;
+      if (!reply) throw new Error('EMPTY');
       return reply.trim();
     } catch (e) {
       lastError = e;
-      console.log('AI ERROR:', model, e.message);
+      console.log('MODEL FAILED:', model, e.message);
     }
   }
-  console.log('OPENROUTER FAILED, TRYING POLLINATIONS');
-  return callPollinations(messages);
+  throw lastError || new Error('AI_FAILED');
 }
 
-async function askAI(jid, text) {
-  const user = getUser(jid);
-  const factsText = user.facts.length
-    ? '\n\nمعلومات معروفة عن هالمستخدم:\n- ' + user.facts.join('\n- ')
-    : '';
-  const messages = [
-    { role: 'system', content: SYSTEM + factsText },
-    ...user.history,
-    { role: 'user', content: text }
-  ];
-  const reply = await callAI(TEXT_MODELS, messages);
-  user.history.push({ role: 'user', content: text });
-  user.history.push({ role: 'assistant', content: reply });
-  user.history = user.history.slice(-40);
-  saveMemory();
+async function callFallback(text) {
+  const url = 'https://text.pollinations.ai/' + encodeURIComponent(systemPrompt() + '\n\nالمستخدم: ' + text);
+  const r = await fetch(url, { signal: AbortSignal.timeout(90000) });
+  if (!r.ok) throw new Error('FALLBACK_FAILED');
+  const reply = (await r.text()).trim();
+  if (!reply) throw new Error('EMPTY');
   return reply;
 }
 
-async function askVision(base64, question) {
-  return callAI(VISION_MODELS, [
-    { role: 'system', content: SYSTEM },
-    {
-      role: 'user',
-      content: [
-        { type: 'text', text: question || 'اشرح شو في بهالصورة بالتفصيل.' },
-        { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,' + base64 } }
-      ]
-    }
-  ]);
-}
+app.get('/health', (req, res) => {
+  res.json({ ok: true, app: 'SHAMTICO AI', activeChats, activeImages });
+});
 
-async function generateImage(prompt) {
-  const url = 'https://image.pollinations.ai/prompt/' + encodeURIComponent(prompt)
-    + '?width=1024&height=1024&nologo=true&seed=' + Date.now();
-  const response = await fetch(url);
-  if (!response.ok) throw new Error('Image HTTP ' + response.status);
-  return Buffer.from(await response.arrayBuffer());
-}
+app.post('/api/chat', async (req, res) => {
+  const id = String(req.body?.id || 'guest').slice(0, 80);
+  const message = String(req.body?.message || '').trim();
+  const image = req.body?.image || '';
+  if (!message && !image) return res.status(400).json({ error: 'اكتب رسالة أولاً' });
 
-let sock = null;
-let starting = false;
-let pairingRequested = false;
-let reconnectDelay = 5000;
+  const ip = req.headers['x-forwarded-for']?.split(',')[0] || req.ip || 'unknown';
+  if (isSpam(ip)) return res.status(429).json({ error: 'عم تبعت بسرعة كبيرة، استنى دقيقة وكمل' });
 
-async function requestPairing() {
-  if (pairingRequested || !sock || !PHONE || sock.authState.creds.registered) return;
-  pairingRequested = true;
-  try {
-    pairingCode = PAIR_CODE.length === 8
-      ? await sock.requestPairingCode(PHONE, PAIR_CODE)
-      : await sock.requestPairingCode(PHONE);
-    status = 'waiting for pairing';
-    console.log('PAIRING CODE:', pairingCode);
-  } catch (e) {
-    status = 'pairing failed: ' + e.message;
-    console.log('PAIRING ERROR:', e.message);
-    console.log('STOPPED: will not retry pairing automatically');
+  if (isExplicit(message)) {
+    return res.json({ reply: 'بعتذر، SHAMTICO AI ما بيقدم محتوى إباحي. إذا عندك سؤال صحي أو تثقيفي محترم، أو أي موضوع تاني، أنا جاهز ساعدك.' });
   }
+
+  activeChats++;
+  try {
+    const history = getSession(id);
+    let reply;
+    if (image) {
+      reply = await callOpenRouter(VISION_MODELS, [
+        { role: 'system', content: systemPrompt() },
+        ...history.slice(-10),
+        { role: 'user', content: [
+          { type: 'text', text: message || 'صف هذه الصورة بالتفصيل' },
+          { type: 'image_url', image_url: { url: image } }
+        ]}
+      ]);
+    } else {
+      let context = '';
+      if (needsSearch(message)) {
+        const results = await webSearch(message);
+        if (results) context = '\n\nنتائج بحث ويب حديثة، جاوب بناءً عليها واذكر إنها من البحث:\n' + results;
+      }
+      try {
+        reply = await callOpenRouter(TEXT_MODELS, [
+          { role: 'system', content: systemPrompt() + context },
+          ...history.slice(-20),
+          { role: 'user', content: message }
+        ]);
+      } catch (e) {
+        console.log('OPENROUTER FAILED, TRYING FALLBACK');
+        reply = await callFallback(message + context);
+      }
+    }
+    history.push({ role: 'user', content: message || '[صورة]' });
+    history.push({ role: 'assistant', content: reply });
+    if (history.length > 40) history.splice(0, history.length - 40);
+    res.json({ reply });
+  } catch (e) {
+    console.log('CHAT ERROR:', e.message);
+    res.status(500).json({ error: 'صار ضغط على السيرفر، جرّب بعد شوي' });
+  } finally {
+    activeChats--;
+  }
+});
+
+app.post('/api/reset', (req, res) => {
+  sessions.delete(String(req.body?.id || 'guest'));
+  res.json({ ok: true });
+});
+
+function imageLimit() {
+  const load = activeChats + activeImages * 3;
+  if (load < 10) return 10;
+  if (load < 30) return 5;
+  return 3;
 }
 
-async function startBot() {
-  if (starting) return;
-  starting = true;
-  try {
-    const authFolder = path.join(__dirname, 'auth_info_v2');
-    const { state, saveCreds } = await useMultiFileAuthState(authFolder);
+app.post('/api/image', async (req, res) => {
+  const prompt = String(req.body?.prompt || '').trim();
+  if (!prompt) return res.status(400).json({ error: 'اكتب وصف الصورة' });
+  if (isExplicit(prompt)) return res.status(400).json({ error: 'بعتذر، ما بولّد صور إباحية' });
 
-    let version;
+  const ip = req.headers['x-forwarded-for']?.split(',')[0] || req.ip || 'unknown';
+  const today = new Date().toISOString().slice(0, 10);
+  const key = ip + ':' + today;
+  const used = imageCounts.get(key) || 0;
+  const limit = imageLimit();
+  if (used >= limit) {
+    return res.status(429).json({ error: 'وصلت لحد الصور اليوم (' + limit + ') حسب ضغط السيرفر، الدردشة لساتها مفتوحة' });
+  }
+
+  activeImages++;
+  try {
+    let english = prompt;
     try {
-      version = (await fetchLatestBaileysVersion()).version;
-    } catch (e) {
-      console.log('VERSION CHECK FAILED:', e.message);
-    }
-
-    sock = makeWASocket({
-      version,
-      auth: state,
-      logger,
-      browser: Browsers.macOS('Chrome'),
-      printQRInTerminal: false,
-      syncFullHistory: false,
-      markOnlineOnConnect: true
-    });
-
-    sock.ev.on('creds.update', saveCreds);
-
-    sock.ev.on('call', async (calls) => {
-      for (const call of calls) {
-        if (call.status !== 'offer') continue;
-        try {
-          await sock.rejectCall(call.id, call.from);
-          await sock.sendMessage(call.from, {
-            text: 'أنا SHAMTICO AI 🤖 ما بستقبل مكالمات صوتية أو فيديو، ابعتلي رسالة نصية أو صورة وبساعدك.'
-          });
-          console.log('CALL REJECTED:', call.from, call.isVideo ? 'video' : 'audio');
-        } catch (e) {
-          console.log('CALL REJECT ERROR:', e.message);
-        }
-      }
-    });
-
-    if (!sock.authState.creds.registered) {
-      if (!PHONE) {
-        status = 'missing PHONE_NUMBER';
-        console.log('ERROR: PHONE_NUMBER is missing');
-      } else {
-        status = 'waiting for pairing';
-        setTimeout(requestPairing, 3000);
-      }
-    }
-
-    sock.ev.on('connection.update', async (update) => {
-      const { connection, lastDisconnect } = update;
-      if (connection === 'open') {
-        status = 'connected';
-        pairingCode = '';
-        reconnectDelay = 5000;
-        console.log('CONNECTED TO WHATSAPP');
-        try {
-          await sock.updateProfileName('SHAMTICO AI');
-          await sock.updateProfileStatus('مساعدك الذكي 🤖 ابعت رسالة أو صورة');
-        } catch (e) {
-          console.log('PROFILE ERROR:', e.message);
-        }
-      }
-      if (connection === 'close') {
-        status = 'disconnected';
-        const code = lastDisconnect?.error?.output?.statusCode;
-        console.log('CLOSE:', code);
-        starting = false;
-        if (code === DisconnectReason.loggedOut) {
-          console.log('LOGGED OUT: delete auth_info_v2 and pair again');
-        } else if (!sock.authState.creds.registered) {
-          console.log('NOT PAIRED: stopped, will not reconnect or request a new code');
-        } else {
-          console.log('Reconnecting in', reconnectDelay / 1000, 'seconds');
-          setTimeout(startBot, reconnectDelay);
-          reconnectDelay = Math.min(reconnectDelay * 2, 300000);
-        }
-      }
-    });
-
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
-      if (type !== 'notify') return;
-      for (const msg of messages) {
-        try {
-          const jid = msg.key.remoteJid;
-          if (!jid || msg.key.fromMe || jid === 'status@broadcast') continue;
-
-          const now = Date.now();
-          if (now - (lastMessageAt.get(jid) || 0) < 1500) continue;
-          lastMessageAt.set(jid, now);
-
-          const inner = unwrap(msg.message);
-          const text = getText(msg.message).trim();
-          const isImage = !!inner?.imageMessage;
-
-          if (!text && !isImage) continue;
-
-          await sock.sendPresenceUpdate('composing', jid);
-
-          if (['مساعدة', '/help', 'help'].includes(text.toLowerCase())) {
-            await sock.sendMessage(jid, {
-              text: 'أهلاً فيك عند SHAMTICO AI 🤖\n\n• ابعت أي سؤال وبجاوبك\n• قلّي اسمك ومعلوماتك وبتذكرها\n• ابعت صورة وبشرحلك ياها\n• اكتب: ارسم قطة على القمر\n• ابعت صورة مع كلمة: عدّلها وخليها كرتون\n• اكتب: شو بتتذكر عني؟\n• اكتب: امسح، لتصفير الذاكرة'
-            }, { quoted: msg });
-            continue;
-          }
-
-          if (['امسح', 'ابدأ من جديد', '/reset'].includes(text)) {
-            memory.delete(jid);
-            saveMemory();
-            await sock.sendMessage(jid, { text: 'تم، مسحت ذاكرة محادثتنا وبلشنا من جديد ✅' }, { quoted: msg });
-            continue;
-          }
-
-          if (/شو بتتذكر عني|شو بتعرف عني|شو متذكر/.test(text)) {
-            const user = getUser(jid);
-            const reply = user.facts.length
-              ? 'اللي متذكرو عنك 🧠\n- ' + user.facts.join('\n- ')
-              : 'لسا ما بعرف عنك شي، قلّي اسمك وأي معلومة وبتذكرها 🧠';
-            await sock.sendMessage(jid, { text: reply }, { quoted: msg });
-            continue;
-          }
-
-          if (text) learnFacts(jid, text);
-
-          const drawMatch = text.match(/^(ارسم|ارسملي|صمم|ولّد صورة|ولد صورة|صورة)\s*[:：]?\s+(.+)/s);
-          if (drawMatch && !isImage) {
-            await sock.sendMessage(jid, { text: 'عم ارسمها... 🎨' }, { quoted: msg });
-            const englishPrompt = await askAI(jid, 'حوّل هالوصف لبرومبت صورة بالإنجليزية فقط، بدون أي شرح: ' + drawMatch[2]);
-            const image = await generateImage(englishPrompt);
-            await sock.sendMessage(jid, { image, caption: 'تفضل 🎨' }, { quoted: msg });
-            continue;
-          }
-
-          if (isImage) {
-            const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
-            const base64 = buffer.toString('base64');
-            const wantsEdit = /^(عدّل|عدل|غيّر|غير|حوّل|حول)/.test(text);
-
-            if (wantsEdit) {
-              await sock.sendMessage(jid, { text: 'عم عدّل الصورة... 🎨' }, { quoted: msg });
-              const description = await askVision(base64, 'اوصف هالصورة بالإنجليزية بدقة شديدة كأنك عم تكتب برومبت لتوليد نفس الصورة: الأشخاص، الملابس، الخلفية، الألوان، الأسلوب. الوصف فقط.');
-              const editedPrompt = await askAI(jid, 'اكتب برومبت صورة بالإنجليزية فقط. الصورة الأصلية: ' + description + '\nالتعديل المطلوب: ' + text);
-              const image = await generateImage(editedPrompt);
-              await sock.sendMessage(jid, { image, caption: 'هي النسخة المعدّلة 🎨 ملاحظة: التعديل إعادة توليد، فممكن تختلف التفاصيل شوي.' }, { quoted: msg });
-            } else {
-              const reply = await askVision(base64, text);
-              await sock.sendMessage(jid, { text: reply }, { quoted: msg });
-            }
-            continue;
-          }
-
-          const reply = await askAI(jid, text);
-          await sock.sendMessage(jid, { text: reply }, { quoted: msg });
-        } catch (e) {
-          console.log('MESSAGE ERROR:', e.message);
-          try {
-            await sock.sendMessage(msg.key.remoteJid, { text: 'صار عندي خطأ مؤقت 😅 جرّب بعد شوي.' }, { quoted: msg });
-          } catch {}
-        } finally {
-          try { await sock.sendPresenceUpdate('paused', msg.key.remoteJid); } catch {}
-        }
-      }
-    });
+      english = await callOpenRouter(TEXT_MODELS, [
+        { role: 'system', content: 'Translate the image description to a detailed English image generation prompt. Reply with the prompt only.' },
+        { role: 'user', content: prompt }
+      ]);
+    } catch (e) {}
+    const seed = Math.floor(Math.random() * 1000000);
+    const url = 'https://image.pollinations.ai/prompt/' + encodeURIComponent(english) + '?width=1024&height=1024&nologo=true&seed=' + seed;
+    imageCounts.set(key, used + 1);
+    res.json({ url, used: used + 1, limit });
   } catch (e) {
-    console.log('START ERROR:', e.message);
-    starting = false;
+    res.status(500).json({ error: 'ما قدرت أولّد الصورة، جرّب مرة تانية' });
+  } finally {
+    activeImages--;
   }
-}
+});
 
-startBot();
+app.get('/', (req, res) => {
+  res.send(`<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SHAMTICO AI</title>
+<style>
+*{box-sizing:border-box;font-family:system-ui,sans-serif}
+body{margin:0;background:#0f0f14;color:#fff;height:100dvh;display:flex;flex-direction:column}
+header{padding:14px;text-align:center;background:#171722;border-bottom:1px solid #2a2a3a}
+header h1{margin:0;font-size:22px}
+header p{margin:4px 0 0;color:#aaa;font-size:13px}
+#chat{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:10px}
+.msg{max-width:85%;padding:11px 14px;border-radius:16px;line-height:1.7;white-space:pre-wrap;word-break:break-word}
+.me{align-self:flex-start;background:#6c3df4}
+.bot{align-self:flex-end;background:#222233}
+.msg img{max-width:100%;border-radius:12px;display:block}
+footer{padding:10px;background:#171722;display:flex;gap:8px;align-items:center}
+#text{flex:1;padding:13px;border-radius:24px;border:1px solid #333;background:#0f0f14;color:#fff;font-size:16px;min-width:0}
+button{border:0;border-radius:50%;width:44px;height:44px;font-size:18px;background:#6c3df4;color:#fff;cursor:pointer;flex-shrink:0}
+.small{background:#2a2a3a}
+</style>
+</head>
+<body>
+<header><h1>SHAMTICO AI</h1><p>دردشة مفتوحة • بحث ويب • اكتب "ارسم" + الوصف لصورة</p></header>
+<div id="chat"></div>
+<footer>
+<button class="small" id="newBtn" title="محادثة جديدة">🗑️</button>
+<button class="small" id="speakBtn" title="سماع آخر رد">🔊</button>
+<button class="small" id="imgBtn" title="إرفاق صورة">🖼️</button>
+<button class="small" id="micBtn" title="صوت">🎤</button>
+<input id="text" placeholder="اكتب رسالتك..." autocomplete="off">
+<button id="sendBtn">➤</button>
+<input type="file" id="file" accept="image/*" hidden>
+</footer>
+<script>
+var chat=document.getElementById('chat');
+var text=document.getElementById('text');
+var pendingImage='';
+var lastReply='';
+var id=localStorage.getItem('shamtico_id');
+if(!id){id='u'+Date.now()+Math.random().toString(36).slice(2);localStorage.setItem('shamtico_id',id);}
+function add(t,cls){
+  var d=document.createElement('div');d.className='msg '+cls;d.textContent=t;
+  if(cls==='bot')lastReply=t;
+  chat.appendChild(d);chat.scrollTop=chat.scrollHeight;return d;
+}
+function addImg(url){
+  var d=document.createElement('div');d.className='msg bot';
+  var i=document.createElement('img');i.src=url;d.appendChild(i);
+  chat.appendChild(d);chat.scrollTop=chat.scrollHeight;
+}
+add('أهلاً فيك بـ SHAMTICO AI 👋 اسألني أي شي، أو عن أخبار اليوم، أو اكتب: ارسم قطة على القمر','bot');
+async function send(){
+  var m=text.value.trim();
+  if(!m&&!pendingImage)return;
+  text.value='';
+  add(m||'[صورة]','me');
+  var wait=add('عم فكّر...','bot');
+  try{
+    if(/^(ارسم|صورة|ولّد صورة)[: ]/.test(m)&&!pendingImage){
+      var p=m.replace(/^(ارسم|صورة|ولّد صورة)[: ]/,'');
+      var r=await fetch('/api/image',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:p})});
+      var data=await r.json();
+      wait.remove();
+      if(data.url){addImg(data.url);add('صورة '+data.used+' من '+data.limit+' اليوم','bot');}
+      else add(data.error||'صار خطأ','bot');
+    }else{
+      var r2=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id,message:m,image:pendingImage})});
+      var data2=await r2.json();
+      wait.textContent=data2.reply||data2.error||'صار خطأ';
+      lastReply=wait.textContent;
+    }
+  }catch(e){wait.textContent='ما في اتصال بالسيرفر، جرّب مرة تانية';}
+  pendingImage='';
+}
+document.getElementById('sendBtn').onclick=send;
+text.addEventListener('keydown',function(e){if(e.key==='Enter')send();});
+var file=document.getElementById('file');
+document.getElementById('imgBtn').onclick=function(){file.click();};
+file.onchange=function(){
+  var f=file.files[0];if(!f)return;
+  var reader=new FileReader();
+  reader.onload=function(){pendingImage=reader.result;add('انرفقت الصورة ✅ اكتب سؤالك عنها وكبس إرسال','bot');};
+  reader.readAsDataURL(f);
+};
+document.getElementById('micBtn').onclick=function(){
+  var SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!SR){add('المتصفح ما بيدعم الإدخال الصوتي','bot');return;}
+  var rec=new SR();rec.lang='ar-SY';
+  rec.onresult=function(e){text.value=e.results[0][0].transcript;send();};
+  rec.start();
+};
+document.getElementById('speakBtn').onclick=function(){
+  if(!lastReply)return;
+  speechSynthesis.cancel();
+  var u=new SpeechSynthesisUtterance(lastReply);u.lang='ar-SY';
+  speechSynthesis.speak(u);
+};
+document.getElementById('newBtn').onclick=async function(){
+  await fetch('/api/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id})});
+  chat.innerHTML='';
+  add('بلشنا محادثة جديدة ✨','bot');
+};
+</script>
+</body>
+</html>`);
+});
+
+app.listen(PORT, () => console.log('SHAMTICO AI running on port ' + PORT));
