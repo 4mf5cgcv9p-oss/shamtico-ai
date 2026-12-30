@@ -2,21 +2,15 @@ import express from 'express';
 
 const app = express();
 const PORT = process.env.PORT || 10000;
-const API_KEY = process.env.OPENROUTER_API_KEY || '';
 
 app.disable('x-powered-by');
 app.use(express.json({ limit: '15mb' }));
 
-const TEXT_MODELS = [
-  'openrouter/free',
-  'meta-llama/llama-3.3-70b-instruct:free',
-  'deepseek/deepseek-chat-v3-0324:free',
-  'qwen/qwen3-235b-a22b:free'
-];
-const VISION_MODELS = [
-  'openrouter/free',
-  'qwen/qwen2.5-vl-72b-instruct:free',
-  'meta-llama/llama-3.2-11b-vision-instruct:free'
+const PROVIDERS = [
+  { url: 'https://text.pollinations.ai/openai', model: 'openai-fast' },
+  { url: 'https://api.llm7.io/v1/chat/completions', model: 'default' },
+  { url: 'https://blockrun.ai/api/v1/chat/completions', model: 'nvidia/nemotron-3.5-lightning' },
+  { url: 'https://api.apisfreellm.com/v1/chat/completions', model: 'free-ai' }
 ];
 
 function systemPrompt() {
@@ -70,60 +64,36 @@ async function webSearch(query) {
     }
     return out.join('\n');
   } catch (e) {
-    console.log('SEARCH FAILED:', e.message);
+    console.log('SEARCH FAILED');
     return '';
   }
 }
 
-async function callOpenRouter(models, messages) {
-  if (!API_KEY) throw new Error('NO_KEY: مفتاح OPENROUTER_API_KEY مو موجود بـ Render');
+async function callAI(messages) {
   let lastError;
-  for (const model of models) {
+  for (const p of PROVIDERS) {
     try {
-      const r = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      const r = await fetch(p.url, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer ' + API_KEY,
-          'HTTP-Referer': 'https://shamtico-ai-1.onrender.com',
-          'X-Title': 'SHAMTICO AI'
-        },
-        body: JSON.stringify({ model, messages }),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: p.model, messages }),
         signal: AbortSignal.timeout(90000)
       });
-      const data = await r.json();
-      if (!r.ok) throw new Error(model + ' => ' + (data?.error?.message || r.status));
+      const data = await r.json().catch(() => null);
+      if (!r.ok) throw new Error('provider ' + r.status);
       const reply = data?.choices?.[0]?.message?.content;
-      if (!reply) throw new Error(model + ' => EMPTY');
+      if (!reply || !reply.trim()) throw new Error('empty');
       return reply.trim();
     } catch (e) {
       lastError = e;
-      console.log('MODEL FAILED:', e.message);
+      console.log('PROVIDER FAILED:', p.url, e.message);
     }
   }
-  throw lastError || new Error('AI_FAILED');
-}
-
-async function callFallback(text) {
-  const urls = [
-    'https://text.pollinations.ai/' + encodeURIComponent(text) + '?model=openai',
-    'https://text.pollinations.ai/' + encodeURIComponent(text)
-  ];
-  let lastError;
-  for (const url of urls) {
-    try {
-      const r = await fetch(url, { signal: AbortSignal.timeout(90000) });
-      if (!r.ok) throw new Error('FALLBACK ' + r.status);
-      const reply = (await r.text()).trim();
-      if (!reply) throw new Error('EMPTY');
-      return reply;
-    } catch (e) { lastError = e; }
-  }
-  throw lastError;
+  throw lastError || new Error('failed');
 }
 
 app.get('/health', (req, res) => {
-  res.json({ ok: true, app: 'SHAMTICO AI', hasKey: !!API_KEY, activeChats, activeImages });
+  res.json({ ok: true, app: 'SHAMTICO AI', activeChats, activeImages });
 });
 
 app.post('/api/chat', async (req, res) => {
@@ -144,7 +114,7 @@ app.post('/api/chat', async (req, res) => {
     const history = getSession(id);
     let reply;
     if (image) {
-      reply = await callOpenRouter(VISION_MODELS, [
+      reply = await callAI([
         { role: 'system', content: systemPrompt() },
         ...history.slice(-10),
         { role: 'user', content: [
@@ -158,20 +128,11 @@ app.post('/api/chat', async (req, res) => {
         const results = await webSearch(message);
         if (results) context = '\n\nنتائج بحث ويب حديثة، جاوب بناءً عليها واذكر إنها من البحث:\n' + results;
       }
-      try {
-        reply = await callOpenRouter(TEXT_MODELS, [
-          { role: 'system', content: systemPrompt() + context },
-          ...history.slice(-20),
-          { role: 'user', content: message }
-        ]);
-      } catch (e) {
-        console.log('OPENROUTER FAILED:', e.message, 'TRYING FALLBACK');
-        try {
-          reply = await callFallback(systemPrompt() + context + '\n\nالمستخدم: ' + message);
-        } catch (e2) {
-          throw new Error(e.message + ' | ' + e2.message);
-        }
-      }
+      reply = await callAI([
+        { role: 'system', content: systemPrompt() + context },
+        ...history.slice(-20),
+        { role: 'user', content: message }
+      ]);
     }
     history.push({ role: 'user', content: message || '[صورة]' });
     history.push({ role: 'assistant', content: reply });
@@ -179,7 +140,7 @@ app.post('/api/chat', async (req, res) => {
     res.json({ reply });
   } catch (e) {
     console.log('CHAT ERROR:', e.message);
-    res.status(500).json({ error: 'ما اشتغل الرد، السبب: ' + e.message });
+    res.status(500).json({ error: 'في ضغط هلئ، جرّب بعد شوي' });
   } finally {
     activeChats--;
   }
@@ -215,7 +176,7 @@ app.post('/api/image', async (req, res) => {
   try {
     let english = prompt;
     try {
-      english = await callOpenRouter(TEXT_MODELS, [
+      english = await callAI([
         { role: 'system', content: 'Translate the image description to a detailed English image generation prompt. Reply with the prompt only.' },
         { role: 'user', content: prompt }
       ]);
