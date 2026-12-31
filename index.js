@@ -253,7 +253,7 @@ function add(text,me,img){
  if(!me){const av=document.createElement("img");av.className="av";av.src=nameURL||logoURL;row.appendChild(av);}
  const wrap=document.createElement("div");wrap.className="wrap";
  const b=document.createElement("div");b.className="bub";
- if(img&&(img.startsWith("data:[STRIPPED]
+ if(img&&(img.startsWith("dat"+"a:")||img.startsWith("https://image.pollinations.ai/"))){
   const i=document.createElement("img");i.src=img;b.appendChild(i);}
  const span=document.createElement("span");span.innerHTML=me?esc(text).replace(/\n/g,"<br>"):md(text);
  b.appendChild(span);wrap.appendChild(b);
@@ -406,7 +406,7 @@ $("file").onchange=async()=>{
   }catch(e){
    imgData=await new Promise(r=>{const rd=new FileReader();
     rd.onload=()=>r(rd.result);rd.readAsDataURL(f);});
-   if(!String(imgData).startsWith("data:[STRIPPED] مو صورة صالحة");imgData="";return;}
+   if(!String(imgData).startsWith("dat"+"a:")){alert("هي مو صورة صالحة");imgData="";return;}
   }
   $("prevBox").innerHTML="";const i=document.createElement("img");i.src=imgData;
   $("prevBox").appendChild(i);$("prev").style.display="block";
@@ -495,7 +495,7 @@ const server = http.createServer(async (req, res) => {
       const body = JSON.parse(await readBody(req, 3000000));
       const image = String(body.image || "");
       const prompt = String(body.prompt || "صف هذه الصورة بالعربية").slice(0, 1000);
-      if (!image.startsWith("data:[STRIPPED] > 2500000) {
+      if (!image.startsWith("dat"+"a:") || image.length > 2500000) {
         return json(res, 400, { error: "image" });
       }
       const r = await fetch("https://text.pollinations.ai/openai", {
