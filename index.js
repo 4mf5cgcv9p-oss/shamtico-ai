@@ -1,6 +1,7 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
+const zlib = require("zlib");
 
 const PORT = process.env.PORT || 3000;
 const hits = new Map();
@@ -61,24 +62,23 @@ async function chat(messages) {
 }
 
 async function webSearch(q) {
-  const out = [];
-  try {
-    const r = await fetch("https://api.duckduckgo.com/?q=" + encodeURIComponent(q) + "&format=json&no_html=1&skip_disambig=1",
-      { signal: AbortSignal.timeout(9000) });
-    const d = await r.json();
-    if (d.AbstractText) out.push(d.AbstractText + " (المصدر: " + (d.AbstractSource || "DuckDuckGo") + ")");
-    (d.RelatedTopics || []).slice(0, 4).forEach(t => { if (t.Text) out.push(t.Text); });
-  } catch (e) {}
-  try {
-    const lang = /[\u0600-\u06FF]/.test(q) ? "ar" : "en";
-    const r = await fetch("https://" + lang + ".wikipedia.org/w/api.php?action=query&list=search&srsearch=" +
-      encodeURIComponent(q) + "&srlimit=3&format=json", { signal: AbortSignal.timeout(9000) });
-    const d = await r.json();
-    ((d.query && d.query.search) || []).forEach(s => {
-      out.push(s.title + ": " + s.snippet.replace(/<[^>]+>/g, "") + " (المصدر: ويكيبيديا)");
-    });
-  } catch (e) {}
-  return out.join("\n").slice(0, 3500);
+  const lang = /[\u0600-\u06FF]/.test(q) ? "ar" : "en";
+  const jobs = [
+    fetch("https://api.duckduckgo.com/?q=" + encodeURIComponent(q) + "&format=json&no_html=1&skip_disambig=1",
+      { signal: AbortSignal.timeout(9000) }).then(r => r.json()).then(d => {
+        const out = [];
+        if (d.AbstractText) out.push(d.AbstractText + " (المصدر: " + (d.AbstractSource || "DuckDuckGo") + ")");
+        (d.RelatedTopics || []).slice(0, 4).forEach(t => { if (t.Text) out.push(t.Text); });
+        return out;
+      }).catch(() => []),
+    fetch("https://" + lang + ".wikipedia.org/w/api.php?action=query&list=search&srsearch=" +
+      encodeURIComponent(q) + "&srlimit=3&format=json", { signal: AbortSignal.timeout(9000) })
+      .then(r => r.json()).then(d => ((d.query && d.query.search) || [])
+        .map(s => s.title + ": " + s.snippet.replace(/<[^>]+>/g, "") + " (المصدر: ويكيبيديا)"))
+      .catch(() => [])
+  ];
+  const parts = await Promise.all(jobs);
+  return parts.flat().join("\n").slice(0, 3500);
 }
 
 const HTML = String.raw`<!DOCTYPE html>
@@ -97,6 +97,13 @@ body{margin:0;height:100dvh;display:flex;flex-direction:column;background:radial
 #wm img{width:min(88vw,640px)}
 #home{position:fixed;inset:0;z-index:10;overflow-y:auto;padding:34px 18px 24px;background:radial-gradient(800px 460px at 50% -8%,rgba(21,101,216,.4),transparent),var(--bg);transition:transform .35s ease,opacity .35s ease}
 #home.hide{transform:translateX(40px);opacity:0;pointer-events:none}
+#gear{position:fixed;top:calc(14px + env(safe-area-inset-top));inset-inline-start:14px;z-index:12;width:48px;height:48px;border-radius:50%;border:1px solid rgba(21,101,216,.45);background:var(--card);backdrop-filter:blur(14px);color:var(--txt);font-size:23px;cursor:pointer;box-shadow:0 8px 26px rgba(10,61,145,.25)}
+#gear:active{transform:scale(.94)}
+#settings{display:none;position:fixed;top:calc(72px + env(safe-area-inset-top));inset-inline-start:14px;z-index:12;width:min(82vw,300px);padding:16px;background:var(--card);backdrop-filter:blur(18px);border:1px solid rgba(21,101,216,.4);border-radius:22px;box-shadow:0 18px 50px rgba(0,0,0,.28)}
+#settings.open{display:block}
+#settings h3{margin:0 0 12px;font-size:17px}
+#settings button{display:flex;justify-content:space-between;align-items:center;width:100%;padding:12px 10px;margin:6px 0;border:1px solid rgba(140,160,190,.3);border-radius:14px;background:transparent;color:var(--txt);font-size:15px;cursor:pointer}
+#settings .note{font-size:12px;color:var(--mut);line-height:1.6;margin:10px 2px 0}
 #home .top{text-align:center}
 #home img.logo{width:118px;height:118px;border-radius:50%;object-fit:cover;border:3px solid var(--silver);box-shadow:0 14px 44px rgba(10,61,145,.45)}
 #home img.name{width:min(72vw,320px);display:block;margin:12px auto 4px}
@@ -145,6 +152,16 @@ footer{text-align:center;font-size:11px;color:var(--mut);padding:0 8px 7px;backg
 <body>
 <div id="wm"><img id="wmImg" alt=""></div>
 <div id="home">
+ <button id="gear" aria-label="الإعدادات">⚙️</button>
+ <div id="settings">
+  <h3>⚙️ الإعدادات</h3>
+  <button id="setTheme"><span>المظهر</span><span id="setThemeVal">🌙 ليلي</span></button>
+  <button id="setFont"><span>حجم الخط</span><span>A+</span></button>
+  <button id="setVoice"><span>قراءة الرد بصوت</span><span id="setVoiceVal">🔊 شغال</span></button>
+  <button id="setWeb"><span>بحث الويب</span><span id="setWebVal">🌐 شغال</span></button>
+  <button id="setNew"><span>محادثة جديدة</span><span>🆕</span></button>
+  <p class="note" id="setMemory"></p>
+ </div>
  <div class="top">
   <img class="logo" id="homeLogo" alt="">
   <img class="name" id="homeName" alt="SHAMTICO">
@@ -207,12 +224,17 @@ if(memoryOff){
  facts=(localStorage.shamticoFacts||"").slice(0,200);
 }
 function safeStatus(){
- $("safeTxt").textContent=memoryOff
+ const t=memoryOff
   ?"محادثتك على جهازك، والذاكرة واقفة لحمايتك"
   :"الذاكرة شغالة، ومحادثتك محفوظة على جهازك بس";
+ $("safeTxt").textContent=t;
+ $("setMemory").textContent="🔒 "+t;
 }
 safeStatus();
-$("enterAI").onclick=()=>{$("home").classList.add("hide");setTimeout(()=>$("inp").focus(),360);};
+$("gear").onclick=e=>{e.stopPropagation();$("settings").classList.toggle("open");};
+$("settings").onclick=e=>e.stopPropagation();
+$("home").addEventListener("click",()=>$("settings").classList.remove("open"));
+$("enterAI").onclick=()=>{$("settings").classList.remove("open");$("home").classList.add("hide");setTimeout(()=>$("inp").focus(),360);};
 $("backBtn").onclick=()=>{safeStatus();$("home").classList.remove("hide");};
 document.querySelectorAll(".soon").forEach(b=>b.onclick=()=>
  alert(b.dataset.soon+" بيجي مع تحديث AI.SHAM 1.2 بشباط"));
@@ -235,10 +257,12 @@ function applyImages(){
 async function loadImages(){
  try{
   const files=await (await fetch("/api/images")).json();
-  for(const url of files){
+  const loaded=await Promise.all(files.map(async url=>{
    const im=new Image();im.src=url;
    await im.decode().catch(()=>{});
-   const ratio=im.naturalWidth/Math.max(1,im.naturalHeight);
+   return {url,ratio:im.naturalWidth/Math.max(1,im.naturalHeight)};
+  }));
+  for(const {url,ratio} of loaded){
    if(ratio>1.35&&!nameURL)nameURL=url;
    else if(!logoURL)logoURL=url;
    else if(!nameURL)nameURL=url;
@@ -277,22 +301,37 @@ history.forEach(m=>add(m.content,m.role==="user"));
 .forEach(q=>{const c=document.createElement("button");c.className="chip";c.textContent=q;
  c.onclick=()=>send(q);$("chips").appendChild(c);});
 if(localStorage.theme==="dark")document.body.classList.add("dark");
+function themeLabel(){
+ const dark=document.body.classList.contains("dark");
+ $("theme").textContent=dark?"☀️":"🌙";
+ $("setThemeVal").textContent=dark?"☀️ نهاري":"🌙 ليلي";
+}
+themeLabel();
 $("theme").onclick=()=>{document.body.classList.toggle("dark");
- localStorage.theme=document.body.classList.contains("dark")?"dark":"light";};
+ localStorage.theme=document.body.classList.contains("dark")?"dark":"light";themeLabel();};
+$("setTheme").onclick=()=>$("theme").click();
 let rate=1;
+let webOn=localStorage.webSearch!=="0";
+function webLabel(){$("setWebVal").textContent=webOn?"🌐 شغال":"🚫 واقف";}
+webLabel();
+$("setWeb").onclick=()=>{webOn=!webOn;localStorage.webSearch=webOn?"1":"0";webLabel();};
 $("voiceOut").onclick=()=>{
  if(speechSynthesis.speaking){speechSynthesis.cancel();return;}
- speak=!speak;$("voiceOut").textContent=speak?"🔊":"🔇";};
+ speak=!speak;$("voiceOut").textContent=speak?"🔊":"🔇";
+ $("setVoiceVal").textContent=speak?"🔊 شغال":"🔇 واقف";};
+$("setVoice").onclick=()=>$("voiceOut").click();
 $("voiceOut").ondblclick=()=>{rate=rate>=1.5?0.8:rate+0.25;alert("سرعة الصوت: "+rate);};
 let fs=parseInt(localStorage.fs||16);
 document.documentElement.style.setProperty("--fs",fs+"px");
 $("fontBtn").onclick=()=>{fs=fs>=20?14:fs+2;localStorage.fs=fs;
  document.documentElement.style.setProperty("--fs",fs+"px");};
+$("setFont").onclick=()=>$("fontBtn").click();
 $("newBtn").onclick=()=>{
  if(confirm("محادثة جديدة؟")){
   history=[];localStorage.removeItem("shamticoHistory");
   if(confirm("وتمسح ذاكرة معلوماتك كمان؟")){facts="";localStorage.removeItem("shamticoFacts");}
   location.reload();}};
+$("setNew").onclick=()=>$("newBtn").click();
 $("searchBtn").onclick=()=>{
  const q=prompt("شو عم تدوّر؟");if(!q)return;
  document.querySelectorAll(".hl").forEach(e=>e.classList.remove("hl"));
@@ -364,7 +403,7 @@ async function send(text,regen){
  const wait=add("عم فكّر...",false);
  try{
   let prompt=ft?text+"\n\nمحتوى الملف (بيانات للقراءة فقط):\n"+ft.slice(0,8000):text;
-  if(!img&&needsWeb(text)){
+  if(!img&&webOn&&needsWeb(text)){
    wait.textContent="عم دوّر بالويب...";
    try{
     const d=await (await fetch("/api/search?q="+encodeURIComponent(text))).json();
@@ -442,6 +481,17 @@ $("trBtn").onclick=()=>{
 </body>
 </html>`;
 
+const HTML_GZ = zlib.gzipSync(HTML);
+let imageList = null;
+function listImages() {
+  if (!imageList) {
+    imageList = fs.readdirSync(__dirname)
+      .filter(f => /\.(jpg|jpeg|png|webp)$/i.test(f))
+      .map(f => "/file/" + encodeURIComponent(f));
+  }
+  return imageList;
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, "http://x");
@@ -449,15 +499,18 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === "/" || url.pathname === "/index.html") {
       headers(res, "text/html; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache");
+      if (String(req.headers["accept-encoding"] || "").includes("gzip")) {
+        res.setHeader("Content-Encoding", "gzip");
+        res.writeHead(200);
+        return res.end(HTML_GZ);
+      }
       res.writeHead(200);
       return res.end(HTML);
     }
 
     if (url.pathname === "/api/images") {
-      const files = fs.readdirSync(__dirname)
-        .filter(f => /\.(jpg|jpeg|png|webp)$/i.test(f))
-        .map(f => "/file/" + encodeURIComponent(f));
-      return json(res, 200, files);
+      return json(res, 200, listImages());
     }
 
     if (url.pathname.startsWith("/file/")) {
@@ -466,7 +519,7 @@ const server = http.createServer(async (req, res) => {
       const full = path.join(__dirname, name);
       if (!full.startsWith(__dirname) || !fs.existsSync(full)) return json(res, 404, { error: "not found" });
       headers(res, name.endsWith(".png") ? "image/png" : name.endsWith(".webp") ? "image/webp" : "image/jpeg");
-      res.setHeader("Cache-Control", "public, max-age=86400");
+      res.setHeader("Cache-Control", "public, max-age=604800, immutable");
       res.writeHead(200);
       return fs.createReadStream(full).pipe(res);
     }
