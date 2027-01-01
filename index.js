@@ -44,7 +44,7 @@ async function chat(messages) {
   try {
     const r = await fetch("https://api.llm7.io/v1/chat/completions", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Authorization": "Bearer unused", 
       body: JSON.stringify({ model: "gpt-oss:20b", messages }),
       signal: AbortSignal.timeout(25000)
     });
@@ -55,7 +55,7 @@ async function chat(messages) {
   } catch (e) {
     const sys = messages.filter(m => m.role === "system").map(m => m.content).join("\n");
     const last = messages[messages.length - 1].content;
-    const r = await fetch("https://text.pollinations.ai/" + encodeURIComponent(sys + "\nالمستخدم: " + last),
+    try{const r2=await fetch("https://text.pollinations.ai/openai",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({model:"openai",messages})});const d2=await r2.json();const t2=d2.choices&&d2.choices[0].message.content;if(t2)return t2;}catch(e2){} r = await fetch("https://text.pollinations.ai/" + encodeURIComponent(sys + "\nالمستخدم: " + last),
       { signal: AbortSignal.timeout(25000) });
     return await r.text();
   }
