@@ -45,7 +45,7 @@ async function chat(messages) {
     const r = await fetch("https://api.llm7.io/v1/chat/completions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: "gpt-oss-120b", messages }),
+      body: JSON.stringify({ model: "gpt-oss:20b", messages }),
       signal: AbortSignal.timeout(25000)
     });
     const d = await r.json();
